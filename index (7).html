@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head>
+<body>
+<title>Sky Wrecker</title>
+<meta name="claude:search" content="A 3D flying game with WebXR VR support. Fly a small plane over a low-poly city, crash into buildings that break apart, pop balloons, and land on a runway. It has an easy flight mode and an expert flight simulator mode with stalls and rudder.">
+<style>
+:root{--ink:#10243a;--panel:#fffffff0;--accent:#ff5a1f;--sky:#8fc7ee}
+html,body{height:100%;margin:0;overflow:hidden;background:var(--sky);color:var(--ink);font:14px/1.4 system-ui,sans-serif;user-select:none;-webkit-user-select:none}
+canvas{display:block;touch-action:none}
+.hud{position:fixed;font:600 13px ui-monospace,monospace;background:var(--panel);border-radius:8px;padding:8px 10px}
+#stats{left:max(10px,env(safe-area-inset-left,0px));top:calc(env(safe-area-inset-top,0px) + 10px);white-space:pre}
+#bar{position:fixed;right:max(10px,env(safe-area-inset-right,0px));top:calc(env(safe-area-inset-top,0px) + 10px);display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:52%}
+button{font:700 13px system-ui,sans-serif;border:0;border-radius:8px;padding:9px 12px;background:var(--panel);color:var(--ink);cursor:pointer}
+button.on,button.go{background:var(--accent);color:#fff}
+button:focus-visible{outline:3px solid var(--ink)}
+#msg{position:fixed;left:50%;top:32%;transform:translateX(-50%);font-weight:800;font-size:22px;text-align:center;color:#fff;text-shadow:0 2px 6px #000a;pointer-events:none;width:90%}
+#menu{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#10243a88;padding:16px;box-sizing:border-box}
+#card{background:#fff;border-radius:14px;padding:20px;max-width:440px;max-height:100%;overflow:auto;box-sizing:border-box}
+h1{margin:0 0 4px;font-size:34px;letter-spacing:-.02em}
+#card p{margin:8px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.row button{border:2px solid var(--ink)}
+#stick,#thr{position:fixed;bottom:calc(env(safe-area-inset-bottom,0px) + 20px);background:#ffffff55;border:2px solid #fff;touch-action:none;display:none}
+#stick{left:24px;width:130px;height:130px;border-radius:50%}
+#thr{right:24px;width:54px;height:160px;border-radius:27px}
+.knob{position:absolute;width:50px;height:50px;border-radius:50%;background:var(--accent);left:40px;top:40px;pointer-events:none}
+#thr .knob{left:2px;top:40px}
+body.touch #stick,body.touch #thr{display:block}
+</style>
+
+<div id="stats" class="hud"></div>
+<div id="bar">
+<button id="bMode"></button><button id="bCam">Camera</button><button id="bReset">Restart</button><button id="bCity">Rebuild city</button><button id="bHelp">Help</button><button id="bVR" hidden>Enter VR</button>
+</div>
+<div id="msg"></div>
+<div id="stick"><div class="knob"></div></div>
+<div id="thr"><div class="knob"></div></div>
+<div id="menu"><div id="card">
+<h1>Sky Wrecker</h1>
+<p>Fly the city. Knock buildings down, pop balloons, or land on the runway.</p>
+<p><b>Easy:</b> arrows or WASD steer (up climbs). Let go and the plane levels itself. <b>Shift / Ctrl</b> speed up and slow down.</p>
+<p><b>Expert:</b> real stick. <b>Down / S</b> pulls the nose up, <b>left/right</b> rolls, <b>Q / E</b> rudder, <b>Shift / Ctrl</b> throttle, <b>F</b> flaps, <b>B</b> wheel brakes. Too slow or too steep and you stall: push the nose down and add power.</p>
+<p><b>Also:</b> R restart, C camera, M switch mode. Gamepads and touch work too.</p>
+<p><b>VR:</b> right stick flies, left stick is throttle and rudder, A restarts, B camera, X mode, Y flaps.</p>
+<p id="vrNote"></p>
+<div class="row"><button class="go" id="bEasy">Fly easy</button><button id="bExpert">Fly expert</button><button id="bRunway">Take off from runway</button></div>
+</div></div>
+
+<script id="phys">
+// Flight model. SI units. Body axes: +x right, +y up, -z forward.
+const G=9.81, RHO=1.225, MASS=1000, AREA=16, THRUST=5500, GEAR=1.3, STALL=0.28;
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]], mul=(a,s)=>[a[0]*s,a[1]*s,a[2]*s];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const len=a=>Math.hypot(a[0],a[1],a[2]), norm=a=>mul(a,1/(len(a)||1));
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function qmul(a,b){const[ax,ay,az,aw]=a,[bx,by,bz,bw]=b;return[ax*bw+aw*bx+ay*bz-az*by,ay*bw+aw*by+az*bx-ax*bz,az*bw+aw*bz+ax*by-ay*bx,aw*bw-ax*bx-ay*by-az*bz]}
+function rot(q,v){const u=[q[0],q[1],q[2]],t=mul(cross(u,v),2);return add(add(v,mul(t,q[3])),cross(u,t))}
+const axis=(x,y,z,a)=>{const s=Math.sin(a/2);return[x*s,y*s,z*s,Math.cos(a/2)]};
+const inv=q=>[-q[0],-q[1],-q[2],q[3]];
+
+function newPlane(runway){
+  return runway?{p:[0,GEAR,520],v:[0,0,0],q:[0,0,0,1],w:[0,0,0],thr:0,flaps:false,ground:true,aoa:0,stall:false,dead:false}
+               :{p:[0,160,750],v:[0,0,-55],q:[0,0,0,1],w:[0,0,0],thr:0.65,flaps:false,ground:false,aoa:0,stall:false,dead:false};
+}
+// c = {pitch,roll,yaw in -1..1 (pitch + = nose up, roll + = right, yaw + = right), brake}
+// returns null, or a crash reason when the ground hit is too hard
+function step(s,c,expert,dt){
+  const V=len(s.v), lv=rot(inv(s.q),s.v);
+  const alpha=V>3?Math.atan2(-lv[1],-lv[2]):0, beta=V>3?Math.asin(clamp(lv[0]/V,-1,1)):0;
+  const fwd=rot(s.q,[0,0,-1]), up=rot(s.q,[0,1,0]), right=rot(s.q,[1,0,0]);
+  const qd=0.5*RHO*V*V, flap=s.flaps?1:0, limit=STALL-0.02*flap;
+  const a=clamp(alpha,-limit,limit), over=Math.max(0,Math.abs(alpha)-limit);
+  let CL=0.25+0.45*flap+5*a;
+  CL*=Math.max(0.35,1-over*3.5);               // lift collapses past the stall angle
+  const CD=0.03+0.06*flap+CL*CL/17+Math.min(1.2,over*2.5)+(c.brake&&!s.ground?0.05:0);
+  let F=[0,-MASS*G,0];
+  const power=!expert&&!s.ground&&c.pitch>0?Math.max(s.thr,s.thr+c.pitch*(1.4-s.thr)):s.thr; // easy mode adds power to climb
+  F=add(F,mul(fwd,THRUST*power*clamp(1.15-V/160,0,1)));
+  if(V>0.5){
+    const vh=mul(s.v,1/V);
+    F=add(F,mul(norm(cross(right,vh)),qd*AREA*CL));
+    F=add(F,mul(vh,-qd*AREA*CD));
+    F=add(F,mul(right,-qd*AREA*1.2*beta));
+  }
+  s.aoa=alpha; s.stall=!s.ground&&Math.abs(alpha)>limit&&V>3;
+
+  const bank=Math.atan2(-right[1],up[1]), pitch=Math.asin(clamp(fwd[1],-1,1));
+  const eff=clamp(qd/1800,0,1.4);             // controls go mushy when slow
+  let tp,ty,tr;                               // target body rates (pitch up, yaw left, roll left)
+  if(expert){
+    tp=c.pitch*1.3*eff*(s.stall?0.45:1) - (s.ground?0:2.2*(alpha-0.02)*Math.min(1,eff+0.25));
+    ty=-c.yaw*0.6*eff - 2.5*beta*eff;
+    tr=-c.roll*2.4*eff*(s.stall?0.35:1) + c.yaw*0.3*eff;
+    if(s.stall) tr+=(bank>=0?-1:1)*Math.min(1.2,over*6); // wing drop
+  }else{
+    const need=clamp((MASS*G/Math.max(0.6,Math.cos(bank))/Math.max(qd*AREA,1)-0.25-0.45*flap)/5,-0.05,0.2);
+    let gamma=c.pitch*0.36;
+    if(V<46&&!s.ground) gamma=Math.min(gamma,(V-38)*0.04); // stall protection
+    const want=s.ground?(c.pitch>0&&V>30?0.17:0):gamma+need;
+    tp=clamp((want-pitch)*2.5,-1,1);
+    tr=-clamp((c.roll*0.8-bank)*3,-1.8,1.8);
+    ty=-2*beta-c.yaw*0.4;
+  }
+  if(s.ground){ tr=0; ty=-(c.yaw||c.roll)*0.6*clamp(V/10,0,1); tp=expert?c.pitch*0.6*clamp((V-25)/10,0,1):tp; }
+  const k=Math.min(1,dt*6);
+  s.w[0]+=(tp-s.w[0])*k; s.w[1]+=(ty-s.w[1])*k; s.w[2]+=(tr-s.w[2])*k;
+  let q=qmul(s.q,axis(1,0,0,s.w[0]*dt));
+  q=qmul(q,axis(0,1,0,s.w[1]*dt));
+  q=qmul(q,axis(0,0,1,s.w[2]*dt));
+  if(!expert&&!s.ground) q=qmul(axis(0,1,0,-G*Math.tan(clamp(bank,-0.9,0.9))/Math.max(V,30)*Math.max(0,up[1])*dt*0.35),q);
+  const n=Math.hypot(...q); s.q=q.map(x=>x/n);
+
+  s.v=add(s.v,mul(F,dt/MASS));
+  if(s.ground){
+    const f2=rot(s.q,[0,0,-1]), flat=norm([f2[0],0,f2[2]]);
+    const along=Math.max(0,s.v[0]*flat[0]+s.v[2]*flat[2]-(c.brake?7:s.thr<0.05?1.2:0.3)*dt);
+    s.v=[flat[0]*along,Math.max(0,s.v[1]),flat[2]*along];
+  }
+  s.p=add(s.p,mul(s.v,dt));
+  if(s.p[1]<=GEAR){
+    if(!s.ground){
+      const u=rot(s.q,[0,1,0]), r=rot(s.q,[1,0,0]), f=rot(s.q,[0,0,-1]);
+      if(s.v[1]<-5) return "Hit the ground too hard";
+      if(u[1]<0.9||Math.abs(r[1])>0.22) return "Wing hit the ground";
+      if(f[1]<-0.14) return "Nose hit the ground";
+      s.ground=true;
+    }
+    s.p[1]=GEAR; if(s.v[1]<0) s.v[1]=0;
+    // settle the nose and wings onto the wheels
+    const f=rot(s.q,[0,0,-1]), r=rot(s.q,[1,0,0]);
+    s.q=qmul(s.q,axis(0,0,1,clamp(-r[1],-1,1)*Math.min(1,dt*5)));
+    if(f[1]<0||c.pitch<=0) s.q=qmul(s.q,axis(1,0,0,-f[1]*Math.min(1,dt*3)));
+  }else if(s.p[1]>GEAR+0.15) s.ground=false;
+  return null;
+}
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+if(!window.THREE){ $('card').innerHTML='<h1>Sky Wrecker</h1><p>The 3D library did not load. Check your internet connection and reload.</p>'; throw new Error('three.js missing'); }
+const T=THREE, renderer=new T.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true; document.body.prepend(renderer.domElement);
+const scene=new T.Scene(); scene.background=new T.Color(0x8fc7ee); scene.fog=new T.Fog(0x8fc7ee,500,2600);
+const camera=new T.PerspectiveCamera(70,innerWidth/innerHeight,0.1,5000);
+const rig=new T.Group(); rig.add(camera); scene.add(rig);
+scene.add(new T.HemisphereLight(0xffffff,0x557744,0.85));
+const sun=new T.DirectionalLight(0xfff1d6,0.8); sun.position.set(300,500,200); scene.add(sun);
+addEventListener('resize',()=>{if(renderer.xr.isPresenting)return;camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+
+const unit=new T.BoxGeometry(1,1,1);
+const lam=c=>new T.MeshLambertMaterial({color:c});
+function box(parent,w,h,d,x,y,z,mat){const m=new T.Mesh(unit,mat);m.scale.set(w,h,d);m.position.set(x,y,z);parent.add(m);return m}
+const flatBox=(w,d,x,z,y,c)=>box(scene,w,0.1,d,x,y,z,lam(c));
+box(scene,9000,2,9000,0,-1.05,0,lam(0x6fa04f));
+flatBox(34,700,0,300,0.02,0x44484e);                       // runway
+for(let z=-20;z<640;z+=30) flatBox(1.2,14,0,z,0.09,0xffffff);
+
+// ---------- city: every building is a stack of blocks that can break off ----------
+const MAX=2600, city=new T.InstancedMesh(unit,new T.MeshLambertMaterial(),MAX);
+city.frustumCulled=false; scene.add(city);
+const winCanvas=document.createElement('canvas'); winCanvas.width=winCanvas.height=64;
+{const g=winCanvas.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,64,64);g.fillStyle='#46607a';for(let x=6;x<64;x+=15)for(let y=8;y<64;y+=20)g.fillRect(x,y,9,12)}
+city.material.map=new T.CanvasTexture(winCanvas);
+let blocks=[], cells=new Map(), loose=new Set();
+const dummy=new T.Object3D(), CELL=60, key=(x,z)=>Math.floor(x/CELL)+','+Math.floor(z/CELL);
+function place(i){const b=blocks[i];dummy.position.set(b.x,b.y,b.z);dummy.rotation.set(b.rx,0,b.rz);dummy.scale.set(b.w,b.h,b.d);dummy.updateMatrix();city.setMatrixAt(i,dummy.matrix);city.instanceMatrix.needsUpdate=true}
+function buildCity(){
+  blocks=[];cells.clear();loose.clear();
+  let seed=7;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+  const colors=[0xe8d9c0,0xc96f4a,0x9fb4c7,0xf2b84b,0xd8dde2,0x7f9c8e,0xb98bb0];
+  const col=new T.Color();
+  for(let gx=-6;gx<=6;gx++)for(let gz=-9;gz<=2;gz++){
+    const x=gx*60, z=gz*60;
+    if(Math.abs(x)<80&&z>-60) continue;                    // keep the runway approach clear
+    if(rnd()<0.18) continue;
+    const w=18+rnd()*14,d=18+rnd()*14, central=Math.max(0,1-Math.hypot(x,z+300)/380);
+    const n=Math.min(14,1+Math.floor(rnd()*4+central*central*10)), color=colors[Math.floor(rnd()*colors.length)];
+    const column=[];
+    for(let f=0;f<n&&blocks.length<MAX;f++){
+      const b={x,y:5+f*10,z,w,h:10,d,vx:0,vy:0,vz:0,rx:0,rz:0,sx:0,sz:0,loose:false,column};
+      const i=blocks.push(b)-1; column.push(i);
+      city.setColorAt(i,col.setHex(color).multiplyScalar(f%2?1:0.92)); place(i);
+      const k=key(x,z); if(!cells.has(k))cells.set(k,[]); cells.get(k).push(i);
+    }
+  }
+  city.count=blocks.length; city.instanceMatrix.needsUpdate=true; city.instanceColor.needsUpdate=true;
+}
+function blockAt(p,r){
+  for(let dx=-1;dx<=1;dx++)for(let dz=-1;dz<=1;dz++){
+    const list=cells.get(key(p[0]+dx*CELL,p[2]+dz*CELL)); if(!list)continue;
+    for(const i of list){const b=blocks[i];
+      if(!b.loose&&Math.abs(p[0]-b.x)<b.w/2+r&&Math.abs(p[1]-b.y)<b.h/2+r&&Math.abs(p[2]-b.z)<b.d/2+r) return i;}
+  }
+  return -1;
+}
+let score=0;
+function knock(i,v){
+  const hit=blocks[i];
+  hit.column.forEach(j=>{const b=blocks[j]; if(b.loose||b.y<hit.y-1)return;
+    const direct=Math.abs(b.y-hit.y)<11, s=direct?0.55:0.1+Math.random()*0.1;
+    b.loose=true; loose.add(j); score+=100;
+    b.vx=v[0]*s+(Math.random()-.5)*8; b.vz=v[2]*s+(Math.random()-.5)*8; b.vy=direct?Math.abs(v[1])*0.2+6:0;
+    b.sx=(Math.random()-.5)*(direct?3:1); b.sz=(Math.random()-.5)*(direct?3:1);
+    b.w*=0.92;b.d*=0.92;
+  });
+}
+function moveDebris(dt){
+  for(const i of loose){const b=blocks[i];
+    b.vy-=G*dt;b.x+=b.vx*dt;b.y+=b.vy*dt;b.z+=b.vz*dt;b.rx+=b.sx*dt;b.rz+=b.sz*dt;
+    const floor=b.h*0.35;
+    if(b.y<floor){b.y=floor;b.vy*=-0.2;b.vx*=0.8;b.vz*=0.8;b.sx*=0.7;b.sz*=0.7;
+      if(Math.hypot(b.vx,b.vz,b.vy)<1.5) loose.delete(i);}
+    place(i);
+  }
+}
+
+// ---------- trees and balloons ----------
+const trees=[];
+for(let n=0;n<140;n++){
+  const x=(n%2?1:-1)*(35+((n*73)%420)), z=((n*137)%900)-60, g=new T.Group();
+  if(Math.abs(x)<40)continue;
+  box(g,1,4,1,0,2,0,lam(0x7a5230));
+  const top=new T.Mesh(new T.ConeGeometry(3.5,8,7),lam(0x2f7a46)); top.position.y=8; g.add(top);
+  g.position.set(x,0,z<-40?z+700:z); scene.add(g); trees.push(g);
+}
+const balloons=[];
+for(let n=0;n<18;n++){
+  const m=new T.Mesh(new T.SphereGeometry(5,12,10),lam([0xff5a1f,0xffd23f,0xe0457b,0x7b5cff][n%4]));
+  m.position.set(((n*191)%600)-300, 90+((n*53)%130), 500-((n*167)%1100)); scene.add(m); balloons.push(m);
+}
+
+// ---------- plane ----------
+const plane=new T.Group(); scene.add(plane);
+const red=lam(0xff5a1f), white=lam(0xf4f4f0), dark=lam(0x222a33);
+const parts=[
+  box(plane,1.1,1.2,5,0,0,0,white),            // fuselage
+  box(plane,5.4,0.16,1.4,-3,0.35,-0.3,red),    // left wing
+  box(plane,5.4,0.16,1.4,3,0.35,-0.3,red),     // right wing
+  box(plane,3.6,0.12,0.8,0,0.2,2.5,red),       // tailplane
+  box(plane,0.12,1.3,0.9,0,1.1,2.5,red),       // fin
+  box(plane,0.8,0.8,0.6,0,0,-2.7,dark),        // cowl
+  box(plane,0.3,0.6,0.3,-0.9,-0.95,-0.8,dark), box(plane,0.3,0.6,0.3,0.9,-0.95,-0.8,dark)
+];
+const prop=box(plane,2.4,0.14,0.05,0,0,-3.05,dark); parts.push(prop);
+const dash=new T.Group(); plane.add(dash);      // cockpit view only
+box(dash,1.0,0.22,0.3,0,0.62,-0.55,dark);
+box(dash,0.05,0.5,0.05,-0.5,0.95,-0.6,dark); box(dash,0.05,0.5,0.05,0.5,0.95,-0.6,dark);
+
+let wreck=[], sparks=[];
+function puff(p,n,color,speed,size,life){
+  const mat=new T.MeshBasicMaterial({color});
+  for(let i=0;i<n;i++){const m=box(scene,size,size,size,p[0],p[1],p[2],mat);
+    sparks.push({m,t:life*(0.5+Math.random()),v:[(Math.random()-.5)*speed,Math.random()*speed*.7,(Math.random()-.5)*speed]})}
+  while(sparks.length>350) scene.remove(sparks.shift().m);
+}
+
+// ---------- sound ----------
+let ac,engine,gain;
+function audio(){
+  if(ac){ac.resume();return}
+  try{ac=new (window.AudioContext||window.webkitAudioContext)();engine=ac.createOscillator();engine.type='sawtooth';
+    const lp=ac.createBiquadFilter();lp.frequency.value=320;gain=ac.createGain();gain.gain.value=0;
+    engine.connect(lp).connect(gain).connect(ac.destination);engine.start();}catch(e){ac=null}
+}
+function noise(sec,vol){
+  if(!ac)return;const buf=ac.createBuffer(1,ac.sampleRate*sec,ac.sampleRate),d=buf.getChannelData(0);
+  for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,2);
+  const s=ac.createBufferSource(),g=ac.createGain();g.gain.value=vol;s.buffer=buf;s.connect(g).connect(ac.destination);s.start();
+}
+
+// ---------- game state ----------
+let S=newPlane(false), expert=false, cockpit=false, flying=false, fromRunway=false, crashText='', landed=false;
+function reset(){
+  S=newPlane(fromRunway); crashText=''; landed=false;
+  wreck.forEach(w=>scene.remove(w.m)); wreck=[]; plane.visible=true; camPos.set(S.p[0],S.p[1]+5,S.p[2]+16);
+}
+function crash(reason,pos){
+  S.dead=true; crashText=reason; plane.updateMatrixWorld(true); plane.visible=false;
+  for(const part of parts){const m=part.clone(); part.getWorldPosition(m.position); part.getWorldQuaternion(m.quaternion); scene.add(m);
+    wreck.push({m,v:[S.v[0]*0.25+(Math.random()-.5)*25,Math.abs(S.v[1])*0.2+Math.random()*14,S.v[2]*0.25+(Math.random()-.5)*25],spin:Math.random()*8-4})}
+  puff(pos,60,0xffa21f,40,2,1); puff(pos,30,0x555a60,14,4,2.5); noise(1.4,0.7);
+}
+const hitPoints=[[0,0,-3],[0,0,0],[-5.5,.35,-.3],[5.5,.35,-.3],[-3,.35,-.3],[3,.35,-.3],[0,1.6,2.5]];
+function collide(){
+  for(const h of hitPoints){
+    const p=add(S.p,rot(S.q,h)), i=blockAt(p,0.3);
+    if(i>=0){knock(i,S.v); return crash('You hit a building',p)}
+    for(const t of trees) if(Math.abs(p[0]-t.position.x)<2.5&&Math.abs(p[2]-t.position.z)<2.5&&p[1]<11&&p[1]>0){t.rotation.z=1.4;return crash('You hit a tree',p)}
+  }
+  for(const b of balloons) if(b.visible&&Math.hypot(S.p[0]-b.position.x,S.p[1]-b.position.y,S.p[2]-b.position.z)<9){
+    b.visible=false; score+=250; puff(b.position.toArray(),25,b.material.color,25,1,0.8); noise(0.25,0.4)}
+}
+
+// ---------- input ----------
+const keys={}, touch={x:0,y:0,on:false}; let touchThr=null, prevPad={};
+function act(a){
+  audio();
+  if(a==='reset')reset();
+  if(a==='cam')cockpit=!cockpit;
+  if(a==='flaps')S.flaps=!S.flaps;
+  if(a==='mode'){expert=!expert;label()}
+}
+addEventListener('keydown',e=>{
+  if(e.code.startsWith('Arrow')||e.code==='Space')e.preventDefault();
+  keys[e.code]=true; if(e.repeat)return;
+  const a={KeyR:'reset',KeyC:'cam',KeyF:'flaps',KeyM:'mode'}[e.code]; if(a&&flying)act(a);
+});
+addEventListener('keyup',e=>keys[e.code]=false);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=false});
+function readInput(dt){
+  const k=(...c)=>c.some(x=>keys[x])?1:0;
+  const arrowUp=k('ArrowUp','KeyW')-k('ArrowDown','KeyS');   // +1 = up key
+  let pitch=expert?-arrowUp:arrowUp, roll=k('ArrowRight','KeyD')-k('ArrowLeft','KeyA'), yaw=k('KeyE')-k('KeyQ');
+  let dthr=k('ShiftLeft','ShiftRight')-k('ControlLeft','ControlRight','KeyZ'), brake=!!k('KeyB','Space');
+  if(touch.on){roll=touch.x; pitch=expert?touch.y:-touch.y}   // screen y is down
+  const dz=v=>Math.abs(v)<0.12?0:v;
+  const pressed=(id,b,a)=>{const now=!!(b&&b.pressed);if(now&&!prevPad[id])act(a);prevPad[id]=now};
+  const session=renderer.xr.getSession();
+  if(session){
+    for(const src of session.inputSources){const g=src.gamepad;if(!g)continue;
+      const x=dz(g.axes[2]||0),y=dz(g.axes[3]||0),right=src.handedness==='right';
+      if(right){if(x)roll=x;if(y)pitch=y;pressed('A',g.buttons[4],'reset');pressed('B',g.buttons[5],'cam')}
+      else{if(x)yaw=x;if(y)dthr=-y;pressed('X',g.buttons[4],'mode');pressed('Y',g.buttons[5],'flaps')}
+      if(g.buttons[1]&&g.buttons[1].pressed)brake=true;
+    }
+  }else{
+    const g=[...(navigator.getGamepads?navigator.getGamepads():[])].find(p=>p&&p.mapping==='standard');
+    if(g){const [lx,ly,rx,ry]=g.axes.map(dz);
+      if(lx)roll=lx; if(ly)pitch=ly; if(rx)yaw=rx; if(ry)dthr=-ry;
+      pressed('g0',g.buttons[0],'reset');pressed('g3',g.buttons[3],'cam');pressed('g2',g.buttons[2],'flaps');pressed('g1',g.buttons[1],'mode');
+      if(g.buttons[6]&&g.buttons[6].pressed)brake=true;}
+  }
+  S.thr=clamp(S.thr+dthr*dt*0.5,0,1); if(touchThr!==null){S.thr=touchThr;touchThr=null}
+  return {pitch,roll,yaw,brake};
+}
+function drag(el,fn,end){
+  const go=e=>{const r=el.getBoundingClientRect();fn((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height)};
+  el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);audio();go(e)};
+  el.onpointermove=e=>{if(el.hasPointerCapture(e.pointerId))go(e)};
+  el.onpointerup=el.onpointercancel=end||null;
+}
+drag($('stick'),(x,y)=>{touch.on=true;touch.x=clamp(x*2-1,-1,1);touch.y=clamp(y*2-1,-1,1);
+  const s=$('stick').firstElementChild.style;s.left=40+touch.x*40+'px';s.top=40+touch.y*40+'px'},
+  ()=>{touch.on=false;const s=$('stick').firstElementChild.style;s.left=s.top='40px'});
+drag($('thr'),(x,y)=>touchThr=clamp(1-y,0,1));
+if(matchMedia('(pointer:coarse)').matches)document.body.classList.add('touch');
+
+function label(){$('bMode').textContent=expert?'Mode: Expert':'Mode: Easy';$('bMode').classList.toggle('on',expert)}
+function start(x,run){expert=x;fromRunway=run;flying=true;$('menu').style.display='none';label();audio();reset()}
+$('bEasy').onclick=()=>start(false,false);
+$('bExpert').onclick=()=>start(true,false);
+$('bRunway').onclick=()=>start(expert,true);
+for(const [id,fn] of [['bMode',()=>act('mode')],['bCam',()=>act('cam')],['bReset',()=>act('reset')],['bCity',()=>{buildCity();trees.forEach(t=>t.rotation.z=0);balloons.forEach(b=>b.visible=true);score=0;reset()}],['bHelp',()=>{flying=false;$('menu').style.display='flex'}]])
+  $(id).onclick=e=>{fn();e.target.blur()};
+
+// ---------- VR ----------
+const panel=document.createElement('canvas');panel.width=512;panel.height=256;
+const panelTex=new T.CanvasTexture(panel);
+const vrHud=new T.Mesh(new T.PlaneGeometry(0.6,0.3),new T.MeshBasicMaterial({map:panelTex,transparent:true,depthTest:false}));
+vrHud.position.set(0,-0.3,-1.1);vrHud.renderOrder=9;vrHud.visible=false;rig.add(vrHud);
+const noVR=()=>$('vrNote').textContent='VR is not available in this window. It needs a headset browser and the game opened from its own HTTPS address.';
+if(navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok=>{if(!ok)return noVR();$('bVR').hidden=false}).catch(noVR); else noVR();
+$('bVR').onclick=async()=>{
+  try{const s=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
+    renderer.xr.setReferenceSpaceType('local');await renderer.xr.setSession(s);
+    if(!flying)start(expert,fromRunway); cockpit=true; vrHud.visible=true;
+    s.addEventListener('end',()=>{vrHud.visible=false;camera.position.set(0,0,0);camera.quaternion.identity()});
+  }catch(e){noVR();$('msg').textContent='Could not start VR here'}
+};
+
+// ---------- loop ----------
+const camPos=new T.Vector3(0,170,780), tmp=new T.Vector3(), clock=new T.Clock(); let acc=0,hudT=0;
+buildCity();label();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),0.05);
+  const c=readInput(dt);
+  if(flying&&!S.dead){
+    acc+=dt;
+    while(acc>=1/120&&!S.dead){acc-=1/120;
+      const bad=step(S,c,expert,1/120);
+      if(bad)crash(bad,S.p); else collide();
+      if(Math.abs(S.p[0])>3000||Math.abs(S.p[2])>3000||S.p[1]>1500){reset();break}
+    }
+    landed=S.ground&&Math.hypot(S.v[0],S.v[2])<1&&!fromRunway;
+  }
+  moveDebris(dt);
+  for(const w of wreck){w.v[1]-=G*dt;w.m.position.x+=w.v[0]*dt;w.m.position.y+=w.v[1]*dt;w.m.position.z+=w.v[2]*dt;
+    if(w.m.position.y<0.3){w.m.position.y=0.3;w.v=[w.v[0]*.8,-w.v[1]*.2,w.v[2]*.8];w.spin*=.8}w.m.rotation.x+=w.spin*dt}
+  sparks=sparks.filter(s=>{s.t-=dt;if(s.t<=0){scene.remove(s.m);return false}s.v[1]-=4*dt;s.m.position.x+=s.v[0]*dt;s.m.position.y=Math.max(0.3,s.m.position.y+s.v[1]*dt);s.m.position.z+=s.v[2]*dt;return true});
+
+  plane.position.fromArray(S.p);plane.quaternion.fromArray(S.q);prop.rotation.z+=dt*(8+S.thr*50);
+  const inCockpit=cockpit&&!S.dead; dash.visible=inCockpit;
+  parts[0].visible=parts[5].visible=!inCockpit;
+  const vr=renderer.xr.isPresenting;
+  if(inCockpit){
+    rig.position.copy(tmp.set(0,1.15,0.2).applyQuaternion(plane.quaternion).add(plane.position));
+    rig.quaternion.copy(plane.quaternion);
+  }else{
+    const f=rot(S.q,[0,0,-1]), flat=norm([f[0],0,f[2]]);
+    const want=tmp.set(S.p[0]-flat[0]*17,Math.max(2,S.p[1]+5-f[1]*8),S.p[2]-flat[2]*17);
+    if(!S.dead) camPos.lerp(want,1-Math.exp(-dt*5));
+    rig.position.copy(camPos);
+    const look=new T.Matrix4().lookAt(camPos,plane.position,new T.Vector3(0,1,0));
+    rig.quaternion.setFromRotationMatrix(look);
+    if(vr){const e=new T.Euler().setFromQuaternion(rig.quaternion,'YXZ');rig.quaternion.setFromEuler(e.set(0,e.y,0,'YXZ'))} // keep horizon level in VR
+  }
+
+  const speed=len(S.v);
+  if(gain){engine.frequency.value=45+S.thr*75+speed*0.4;gain.gain.value=flying&&!S.dead?0.05+S.thr*0.05:0}
+  const warn=S.dead?crashText+'\nPress R, A or Restart':S.stall&&expert?'STALL: nose down, add power':landed?'Nice landing!':'';
+  hudT+=dt;
+  if(hudT>0.1){hudT=0;
+    const lines=['SPEED '+Math.round(speed*3.6)+' km/h','ALT   '+Math.round(Math.max(0,S.p[1]-GEAR))+' m','CLIMB '+S.v[1].toFixed(1)+' m/s','POWER '+Math.round(S.thr*100)+' %','SCORE '+score];
+    if(expert)lines.push('AOA   '+Math.round(S.aoa*57.3)+'°','FLAPS '+(S.flaps?'down':'up'));
+    $('stats').textContent=lines.join('\n');
+    $('msg').textContent=warn;$('msg').style.whiteSpace='pre-line';
+    $('thr').firstElementChild.style.top=(1-S.thr)*106+'px';
+    if(vr){const g=panel.getContext('2d');g.clearRect(0,0,512,256);g.fillStyle='#10243acc';g.fillRect(0,0,512,256);g.fillStyle='#fff';g.font='bold 24px monospace';
+      lines.forEach((l,i)=>g.fillText(l,16,30+i*30));g.fillStyle='#ffd23f';g.font='bold 22px sans-serif';warn.split('\n').forEach((l,i)=>g.fillText(l,16,230+i*22-(warn.includes('\n')?8:0)));panelTex.needsUpdate=true}
+  }
+  renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
